@@ -12,11 +12,11 @@ const normalizePath = (value: string, fallback: string): string => {
 export const ENV = {
   appName: import.meta.env.VITE_APP_NAME || 'ZUSKO Rider',
   appDomain: normalizeUrl(import.meta.env.VITE_APP_DOMAIN, 'https://rider.zusko.in'),
-  apiUrl: normalizeUrl(import.meta.env.VITE_API_URL, 'https://api.zusko.in'),
+  apiUrl: normalizeUrl(import.meta.env.VITE_API_URL, 'https://zusko-api.zusko.workers.dev'),
   apiPrefix: normalizePath(import.meta.env.VITE_API_PREFIX, '/api'),
   socketUrl: normalizeUrl(
     import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL,
-    'https://api.zusko.in',
+    'https://zusko-api.zusko.workers.dev',
   ),
   socketPath: normalizePath(import.meta.env.VITE_SOCKET_PATH, '/socket.io'),
   socketNamespace: normalizePath(import.meta.env.VITE_SOCKET_NAMESPACE, '/'),
