@@ -20,17 +20,24 @@ import {
   broadcastSessionEvent,
   clearAccessToken,
   extractCsrfFromResponse,
+  extractSessionExpiresAtFromPayload,
   extractSessionIdFromResponse,
   extractTokenFromPayload,
   getActiveRiderId,
   getActiveSessionId,
+  getSessionExpiresAt,
   httpClient,
+  hydrateSessionFromTabStorage,
+  isSessionLocallyExpired,
   normalizeApiError,
   refreshAccessToken,
   setAccessToken,
   setSessionContext,
 } from './httpClient';
 import { normalizeRiderProfile, normalizeSessions, unwrapData } from './normalizers';
+
+const DEFAULT_SESSION_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours
+let restoreSessionPromise: Promise<RiderProfile | null> | null = null;
 
 function syncTokensFromAuthPayload(
   headers: Record<string, unknown>,
@@ -39,14 +46,20 @@ function syncTokensFromAuthPayload(
 ): void {
   const sessionId = extractSessionIdFromResponse(headers, data);
   const csrf = extractCsrfFromResponse(headers, data);
-  if (sessionId || csrf || riderId) {
+  const token = extractTokenFromPayload(data);
+  const expiresAt =
+    extractSessionExpiresAtFromPayload(data, { allowRelativeExpiresIn: true }) ??
+    getSessionExpiresAt() ??
+    (sessionId ? Date.now() + DEFAULT_SESSION_TTL_MS : null);
+
+  if (sessionId || csrf || riderId || expiresAt) {
     setSessionContext({
       ...(sessionId ? { sessionId } : {}),
       ...(csrf ? { csrfToken: csrf } : {}),
       ...(riderId ? { riderId } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
     });
   }
-  const token = extractTokenFromPayload(data);
   if (token) {
     setAccessToken(token);
   }
@@ -98,26 +111,76 @@ export const authService = {
   },
 
   async restoreSession(): Promise<RiderProfile | null> {
-    try {
-      await refreshAccessToken();
-      const profile = await this.getMe();
-      if (profile.riderId || profile.id) {
-        setSessionContext({ riderId: profile.riderId || profile.id });
-      }
-      return profile;
-    } catch (error) {
-      const parsed = normalizeApiError(error);
-      if (parsed.status === 401 || parsed.status === 403 || parsed.status === 400) {
-        clearAccessToken();
-        return null;
-      }
-      throw error;
+    if (restoreSessionPromise) {
+      return restoreSessionPromise;
     }
+
+    const activeRestore = (async () => {
+      try {
+        if (isSessionLocallyExpired()) {
+          clearAccessToken();
+          return null;
+        }
+
+        const hydrated = hydrateSessionFromTabStorage();
+        if (hydrated?.accessToken && hydrated?.sessionId) {
+          try {
+            const profile = await this.getMe();
+            if (isSessionLocallyExpired()) {
+              clearAccessToken();
+              return null;
+            }
+            if (profile.riderId || profile.id) {
+              setSessionContext({ riderId: profile.riderId || profile.id });
+            }
+            return profile;
+          } catch (meError) {
+            const parsedMe = normalizeApiError(meError);
+            if (parsedMe.status === 401 || parsedMe.status === 403 || parsedMe.status === 400) {
+              clearAccessToken();
+              return null;
+            }
+            throw meError;
+          }
+        }
+
+        await refreshAccessToken();
+        if (isSessionLocallyExpired()) {
+          clearAccessToken();
+          return null;
+        }
+        const profile = await this.getMe();
+        if (profile.riderId || profile.id) {
+          setSessionContext({ riderId: profile.riderId || profile.id });
+        }
+        return profile;
+      } catch (error) {
+        const parsed = normalizeApiError(error);
+        if (parsed.status === 401 || parsed.status === 403 || parsed.status === 400) {
+          clearAccessToken();
+          return null;
+        }
+        throw error;
+      }
+    })().finally(() => {
+      if (restoreSessionPromise === activeRestore) {
+        restoreSessionPromise = null;
+      }
+    });
+
+    restoreSessionPromise = activeRestore;
+    return activeRestore;
   },
 
   async getMe(signal?: AbortSignal): Promise<RiderProfile> {
     const response = await httpClient.get(API_ENDPOINTS.auth.me, { signal });
-    return normalizeRiderProfile(response.data);
+    const profile = normalizeRiderProfile(response.data);
+    syncTokensFromAuthPayload(
+      response.headers as Record<string, unknown>,
+      response.data,
+      profile.riderId || profile.id || null,
+    );
+    return profile;
   },
 
   async logout(): Promise<void> {

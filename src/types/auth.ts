@@ -31,6 +31,7 @@ export interface RiderSession {
   userAgent?: string | null;
   lastActiveAt: string;
   createdAt?: string | null;
+  expiresAt?: string | null;
   isCurrent: boolean;
 }
 

@@ -7,11 +7,13 @@ let inMemoryAccessToken: string | null = null;
 let inMemoryCsrfToken: string | null = null;
 let inMemorySessionId: string | null = null;
 let inMemoryRiderId: string | null = null;
+let inMemoryExpiresAt: number | null = null;
 let refreshPromise: Promise<string | null> | null = null;
 let refreshCooldownUntil = 0;
 
 const TAB_SESSION_STORAGE_KEY = 'zusko_rider_tab_session';
 const BROADCAST_CHANNEL_NAME = 'zusko_rider_session_sync';
+const DEFAULT_SESSION_TTL_MS = 5 * 60 * 60 * 1000; // 5 hours
 
 type TokenListener = (token: string | null) => void;
 type AuthEventListener = (reason: 'expired' | 'suspended', message?: string) => void;
@@ -37,10 +39,12 @@ const CSRF_COOKIE_NAMES = [
   'xsrf-token',
 ];
 
-interface StoredTabSessionMeta {
+export interface StoredTabSessionMeta {
   sessionId?: string | null;
   csrfToken?: string | null;
   riderId?: string | null;
+  accessToken?: string | null;
+  expiresAt?: number | null;
 }
 
 function readTabSessionStorage(): StoredTabSessionMeta | null {
@@ -58,7 +62,10 @@ function readTabSessionStorage(): StoredTabSessionMeta | null {
 function writeTabSessionStorage(meta: StoredTabSessionMeta | null): void {
   if (typeof sessionStorage === 'undefined') return;
   try {
-    if (!meta || (!meta.sessionId && !meta.csrfToken && !meta.riderId)) {
+    if (
+      !meta ||
+      (!meta.sessionId && !meta.csrfToken && !meta.riderId && !meta.accessToken && !meta.expiresAt)
+    ) {
       sessionStorage.removeItem(TAB_SESSION_STORAGE_KEY);
       return;
     }
@@ -66,6 +73,28 @@ function writeTabSessionStorage(meta: StoredTabSessionMeta | null): void {
   } catch {
     // Ignore storage quota errors in restricted webviews
   }
+}
+
+function syncTabSessionSnapshot(): void {
+  const sid = getActiveSessionId();
+  if (!sid) return;
+  const existing = readTabSessionStorage();
+  const sameSession = existing?.sessionId === sid;
+  const nextCsrf = inMemoryCsrfToken ?? (sameSession ? existing?.csrfToken ?? null : null);
+  const nextRiderId = inMemoryRiderId ?? (sameSession ? existing?.riderId ?? null : null);
+  const nextAccessToken =
+    inMemoryAccessToken ?? (sameSession ? existing?.accessToken ?? null : null);
+  const nextExpiresAt =
+    inMemoryExpiresAt ??
+    (sameSession && typeof existing?.expiresAt === 'number' ? existing.expiresAt : null);
+
+  writeTabSessionStorage({
+    sessionId: sid,
+    csrfToken: nextCsrf,
+    riderId: nextRiderId,
+    accessToken: nextAccessToken,
+    expiresAt: nextExpiresAt,
+  });
 }
 
 export function getActiveSessionId(): string | null {
@@ -76,10 +105,98 @@ export function getActiveRiderId(): string | null {
   return inMemoryRiderId || readTabSessionStorage()?.riderId || null;
 }
 
+export function getSessionExpiresAt(): number | null {
+  if (typeof inMemoryExpiresAt === 'number' && inMemoryExpiresAt > 0) {
+    return inMemoryExpiresAt;
+  }
+  const stored = readTabSessionStorage();
+  return typeof stored?.expiresAt === 'number' && stored.expiresAt > 0 ? stored.expiresAt : null;
+}
+
+export function isSessionLocallyExpired(now = Date.now()): boolean {
+  const expiresAt = getSessionExpiresAt();
+  return typeof expiresAt === 'number' && expiresAt > 0 && now >= expiresAt;
+}
+
+export function extractSessionExpiresAtFromPayload(
+  payload: unknown,
+  options: { allowRelativeExpiresIn?: boolean } = {},
+): number | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const data = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as Record<string, unknown>;
+
+  const hasSessionMarkers = Boolean(
+    data.sessionExpiresAt ??
+      obj.sessionExpiresAt ??
+      data.refreshExpiresAt ??
+      obj.refreshExpiresAt ??
+      data.sessionId ??
+      obj.sessionId ??
+      data.accessToken ??
+      obj.accessToken,
+  );
+
+  if (options.allowRelativeExpiresIn || hasSessionMarkers) {
+    const rawSeconds = data.expiresInSeconds ?? obj.expiresInSeconds;
+    if (typeof rawSeconds === 'number' && Number.isFinite(rawSeconds)) {
+      return rawSeconds <= 0 ? Date.now() : Date.now() + rawSeconds * 1000;
+    }
+  }
+
+  const rawIso =
+    data.sessionExpiresAt ??
+    obj.sessionExpiresAt ??
+    data.refreshExpiresAt ??
+    obj.refreshExpiresAt ??
+    (options.allowRelativeExpiresIn ? data.expiresAt ?? obj.expiresAt : undefined);
+
+  if (typeof rawIso === 'string' && rawIso.trim()) {
+    const parsed = Date.parse(rawIso.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  } else if (typeof rawIso === 'number' && Number.isFinite(rawIso) && rawIso > 0) {
+    return rawIso;
+  }
+
+  return null;
+}
+
+export function hydrateSessionFromTabStorage(): StoredTabSessionMeta | null {
+  const stored = readTabSessionStorage();
+  if (!stored) return null;
+
+  if (typeof stored.expiresAt === 'number' && stored.expiresAt > 0 && Date.now() >= stored.expiresAt) {
+    clearAccessToken();
+    return null;
+  }
+
+  if (stored.sessionId && !inMemorySessionId) {
+    inMemorySessionId = stored.sessionId;
+  }
+  if (stored.csrfToken && !inMemoryCsrfToken) {
+    inMemoryCsrfToken = stored.csrfToken;
+  }
+  if (stored.riderId && !inMemoryRiderId) {
+    inMemoryRiderId = stored.riderId;
+  }
+  if (typeof stored.expiresAt === 'number' && stored.expiresAt > 0 && !inMemoryExpiresAt) {
+    inMemoryExpiresAt = stored.expiresAt;
+  }
+  if (stored.accessToken && !inMemoryAccessToken) {
+    inMemoryAccessToken = stored.accessToken;
+    tokenListeners.forEach((listener) => listener(stored.accessToken ?? null));
+  }
+
+  return stored;
+}
+
 export function setSessionContext(meta: {
   sessionId?: string | null;
   csrfToken?: string | null;
   riderId?: string | null;
+  expiresAt?: number | null;
 }): void {
   if (meta.sessionId !== undefined) {
     inMemorySessionId = meta.sessionId && meta.sessionId.trim() ? meta.sessionId.trim() : null;
@@ -90,17 +207,16 @@ export function setSessionContext(meta: {
   if (meta.riderId !== undefined) {
     inMemoryRiderId = meta.riderId && meta.riderId.trim() ? meta.riderId.trim() : null;
   }
-
-  // Persist ONLY non-secret sessionId/csrfToken/riderId in tab-isolated sessionStorage
-  // whenever an explicit server sessionId exists (never stores refreshToken or tokens in localStorage).
-  const sid = getActiveSessionId();
-  if (sid) {
-    writeTabSessionStorage({
-      sessionId: sid,
-      csrfToken: inMemoryCsrfToken,
-      riderId: inMemoryRiderId,
-    });
+  if (meta.expiresAt !== undefined) {
+    inMemoryExpiresAt =
+      typeof meta.expiresAt === 'number' && Number.isFinite(meta.expiresAt) && meta.expiresAt > 0
+        ? meta.expiresAt
+        : null;
   }
+
+  // Persist tab-isolated session state (never stores refreshToken and never writes to localStorage)
+  // whenever an explicit server sessionId exists.
+  syncTabSessionSnapshot();
 }
 
 function readCsrfCookie(targetSessionId?: string | null): string | null {
@@ -147,14 +263,7 @@ export function getCsrfToken(sessionId?: string | null): string | null {
 
 export function setCsrfToken(token: string | null): void {
   inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
-  const sid = getActiveSessionId();
-  if (sid) {
-    writeTabSessionStorage({
-      sessionId: sid,
-      csrfToken: inMemoryCsrfToken,
-      riderId: getActiveRiderId(),
-    });
-  }
+  syncTabSessionSnapshot();
 }
 
 export function extractCsrfFromResponse(
@@ -208,6 +317,7 @@ export function getAccessToken(): string | null {
 
 export function setAccessToken(token: string | null): void {
   inMemoryAccessToken = token;
+  syncTabSessionSnapshot();
   tokenListeners.forEach((listener) => listener(token));
 }
 
@@ -215,6 +325,7 @@ export function clearAccessToken(): void {
   inMemoryCsrfToken = null;
   inMemorySessionId = null;
   inMemoryRiderId = null;
+  inMemoryExpiresAt = null;
   refreshCooldownUntil = 0;
   writeTabSessionStorage(null);
   setAccessToken(null);
@@ -356,11 +467,17 @@ async function withRefreshLock<T>(sessionId: string | null, fn: () => Promise<T>
 
 export async function refreshAccessToken(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
+  if (isSessionLocallyExpired()) {
+    clearAccessToken();
+    const expiredMessage = 'Your 5-hour session has expired. Please log in again.';
+    emitAuthEvent('expired', expiredMessage);
+    throw new Error(expiredMessage);
+  }
   if (Date.now() < refreshCooldownUntil) {
     throw new Error('Session refresh is temporarily rate limited. Please retry shortly.');
   }
 
-  refreshPromise = (async () => {
+  const activeRefresh = (async () => {
     const activeSessionId = getActiveSessionId();
     try {
       return await withRefreshLock(activeSessionId, async () => {
@@ -389,11 +506,16 @@ export async function refreshAccessToken(): Promise<string | null> {
           (response.data as Record<string, unknown> | undefined)?.rider as Record<string, unknown> | undefined;
         const nextRiderId =
           typeof respRider?.riderId === 'string' ? respRider.riderId : getActiveRiderId();
+        const nextExpiresAt =
+          extractSessionExpiresAtFromPayload(response.data, { allowRelativeExpiresIn: true }) ??
+          getSessionExpiresAt() ??
+          Date.now() + DEFAULT_SESSION_TTL_MS;
 
         setSessionContext({
           sessionId: nextSessionId,
           csrfToken: nextCsrf ?? csrf ?? null,
           riderId: nextRiderId,
+          expiresAt: nextExpiresAt,
         });
 
         if (nextSessionId && nextCsrf) {
@@ -442,12 +564,15 @@ export async function refreshAccessToken(): Promise<string | null> {
       // Clear tokens only on genuine 401/403 session invalidation
       clearAccessToken();
       throw error;
-    } finally {
+    }
+  })().finally(() => {
+    if (refreshPromise === activeRefresh) {
       refreshPromise = null;
     }
-  })();
+  });
 
-  return refreshPromise;
+  refreshPromise = activeRefresh;
+  return activeRefresh;
 }
 
 httpClient.interceptors.request.use((config) => {
@@ -482,10 +607,20 @@ httpClient.interceptors.response.use(
       response.headers as Record<string, unknown>,
       response.data,
     );
-    if (nextSessionId || nextCsrf) {
+    const requestUrl = response.config?.url || '';
+    const isMeOrAuthSessionResponse =
+      requestUrl.includes(API_ENDPOINTS.auth.me) ||
+      requestUrl.includes(API_ENDPOINTS.auth.loginVerifyOtp) ||
+      requestUrl.includes(API_ENDPOINTS.auth.refresh) ||
+      requestUrl.includes(API_ENDPOINTS.auth.changePassword);
+    const nextExpiresAt = extractSessionExpiresAtFromPayload(response.data, {
+      allowRelativeExpiresIn: isMeOrAuthSessionResponse,
+    });
+    if (nextSessionId || nextCsrf || (nextExpiresAt && getActiveSessionId())) {
       setSessionContext({
         ...(nextSessionId ? { sessionId: nextSessionId } : {}),
         ...(nextCsrf ? { csrfToken: nextCsrf } : {}),
+        ...(nextExpiresAt ? { expiresAt: nextExpiresAt } : {}),
       });
     }
     return response;

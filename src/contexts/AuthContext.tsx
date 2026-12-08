@@ -4,19 +4,24 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { authService } from '../services/authService';
 import {
+  broadcastSessionEvent,
   clearAccessToken,
   getAccessToken,
   getActiveRiderId,
   getActiveSessionId,
+  getSessionExpiresAt,
+  isSessionLocallyExpired,
   normalizeApiError,
   setSessionContext,
   subscribeAuthEvents,
   subscribeCrossTabSessionSync,
+  subscribeTokenChanges,
 } from '../services/httpClient';
 import { riderSocket } from '../services/socketService';
 import type {
@@ -33,6 +38,7 @@ interface AuthContextValue {
   isBootstrapping: boolean;
   isSuspended: boolean;
   suspensionMessage: string | null;
+  sessionExpiresAt: number | null;
   pendingLoginChallenge: LoginChallengeResponse | null;
   hasPendingOtp: boolean;
   initiateLogin: (payload: LoginRequest) => Promise<LoginChallengeResponse>;
@@ -63,8 +69,10 @@ function isEligibleAuthenticatedRider(rider: RiderProfile | null): boolean {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [isBootstrapping, setIsBootstrapping] = useState(true);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(() => getSessionExpiresAt());
   const [pendingLoginChallenge, setPendingLoginChallenge] =
     useState<LoginChallengeResponse | null>(null);
+  const sessionExpiredRef = useRef(false);
   const [suspendedState, setSuspendedState] = useState<{
     suspended: boolean;
     message: string | null;
@@ -77,19 +85,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (restored) {
         if (isAccountDisabled(restored)) {
           setRider(restored);
+          setSessionExpiresAt(getSessionExpiresAt());
           setSuspendedState({
             suspended: true,
             message: restored.suspensionReason || 'Your rider account has been suspended.',
           });
           riderSocket.disconnect();
         } else if (isEligibleAuthenticatedRider(restored)) {
-          setRider(restored);
-          setSuspendedState({ suspended: false, message: null });
+          if (isSessionLocallyExpired()) {
+            clearAccessToken();
+            setSessionExpiresAt(null);
+            setRider(null);
+          } else {
+            sessionExpiredRef.current = false;
+            setRider(restored);
+            setSessionExpiresAt(getSessionExpiresAt());
+            setSuspendedState({ suspended: false, message: null });
+          }
         } else {
           clearAccessToken();
+          setSessionExpiresAt(null);
           setRider(null);
         }
       } else {
+        setSessionExpiresAt(null);
         setRider(null);
       }
     } catch (error) {
@@ -97,7 +116,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (parsed.isSuspended) {
         setSuspendedState({ suspended: true, message: parsed.message });
       }
-      clearAccessToken();
+      if (!parsed.isNetworkError && parsed.status < 500 && parsed.status !== 429) {
+        clearAccessToken();
+        setSessionExpiresAt(null);
+      }
       setRider(null);
     } finally {
       setIsBootstrapping(false);
@@ -109,6 +131,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [bootstrap]);
 
   useEffect(() => {
+    const unsubToken = subscribeTokenChanges((token) => {
+      setSessionExpiresAt(token ? getSessionExpiresAt() : null);
+    });
+
     const unsubAuth = subscribeAuthEvents((reason, message) => {
       if (reason === 'suspended') {
         setSuspendedState({
@@ -116,10 +142,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           message: message || 'Your rider account has been disabled. Contact ZUSKO dispatch.',
         });
         setPendingLoginChallenge(null);
+        setSessionExpiresAt(null);
         clearAccessToken();
         riderSocket.disconnect();
       } else if (reason === 'expired') {
         setPendingLoginChallenge(null);
+        setSessionExpiresAt(null);
         clearAccessToken();
         setRider(null);
         riderSocket.disconnect();
@@ -140,6 +168,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             csrfToken: evt.csrfToken,
             riderId: evt.riderId ?? currentRiderId,
           });
+          setSessionExpiresAt(getSessionExpiresAt());
         }
         return;
       }
@@ -147,6 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (evt.type === 'SESSION_LOGGED_OUT') {
         if (evt.sessionId && currentSid && evt.sessionId === currentSid) {
           setPendingLoginChallenge(null);
+          setSessionExpiresAt(null);
           clearAccessToken();
           setRider(null);
           riderSocket.disconnect();
@@ -158,6 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (evt.type === 'RIDER_LOGOUT_ALL') {
         if (evt.riderId && currentRiderId && evt.riderId === currentRiderId) {
           setPendingLoginChallenge(null);
+          setSessionExpiresAt(null);
           clearAccessToken();
           setRider(null);
           riderSocket.disconnect();
@@ -173,6 +204,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             message: evt.message || 'Your rider account has been disabled. Contact ZUSKO dispatch.',
           });
           setPendingLoginChallenge(null);
+          setSessionExpiresAt(null);
           clearAccessToken();
           riderSocket.disconnect();
         }
@@ -180,6 +212,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     return () => {
+      unsubToken();
       unsubAuth();
       unsubSync();
     };
@@ -196,6 +229,82 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       riderSocket.disconnect();
     }
   }, [isAuthenticated]);
+
+  const expireSession = useCallback(() => {
+    if (sessionExpiredRef.current) return;
+    sessionExpiredRef.current = true;
+    const expiredSid = getActiveSessionId();
+    const expiredRiderId = getActiveRiderId() || rider?.riderId || rider?.id || null;
+    riderSocket.disconnect();
+    setPendingLoginChallenge(null);
+    setSessionExpiresAt(null);
+    clearAccessToken();
+    setRider(null);
+    setSuspendedState({ suspended: false, message: null });
+    apiMemoryCache.clear();
+    if (expiredSid) {
+      broadcastSessionEvent({
+        type: 'SESSION_LOGGED_OUT',
+        sessionId: expiredSid,
+        riderId: expiredRiderId,
+      });
+    }
+  }, [rider?.id, rider?.riderId]);
+
+  // Auto-logout once the fixed 5-hour session deadline elapses (covering open tabs, wake-from-sleep, and focus/visibility return).
+  useEffect(() => {
+    if (!isAuthenticated || !sessionExpiresAt) {
+      return undefined;
+    }
+
+    const checkAndExpireIfDue = () => {
+      const latestExpiresAt = getSessionExpiresAt() ?? sessionExpiresAt;
+      if (!latestExpiresAt) return false;
+      if (Date.now() >= latestExpiresAt) {
+        expireSession();
+        return true;
+      }
+      return false;
+    };
+
+    if (checkAndExpireIfDue()) {
+      return undefined;
+    }
+
+    const remainingMs = Math.max(0, sessionExpiresAt - Date.now());
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    const timerId = window.setTimeout(() => {
+      if (!checkAndExpireIfDue()) {
+        setSessionExpiresAt(getSessionExpiresAt());
+      }
+    }, Math.min(remainingMs, MAX_TIMEOUT_MS));
+
+    const handleResumeCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      checkAndExpireIfDue();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleResumeCheck);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleResumeCheck);
+      window.addEventListener('pageshow', handleResumeCheck);
+    }
+
+    return () => {
+      window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleResumeCheck);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleResumeCheck);
+        window.removeEventListener('pageshow', handleResumeCheck);
+      }
+    };
+  }, [isAuthenticated, sessionExpiresAt, expireSession]);
 
   const initiateLogin = useCallback(
     async (payload: LoginRequest): Promise<LoginChallengeResponse> => {
@@ -234,8 +343,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw new Error('Account verification or Admin approval is incomplete.');
       }
 
+      sessionExpiredRef.current = false;
       setPendingLoginChallenge(null);
       setSuspendedState({ suspended: false, message: null });
+      setSessionExpiresAt(getSessionExpiresAt());
       setRider(verifiedRider);
       if (getAccessToken()) {
         riderSocket.connect();
@@ -261,6 +372,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     riderSocket.disconnect();
     setPendingLoginChallenge(null);
+    setSessionExpiresAt(null);
     await authService.logout();
     clearAccessToken();
     setRider(null);
@@ -270,6 +382,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logoutAll = useCallback(async () => {
     riderSocket.disconnect();
     setPendingLoginChallenge(null);
+    setSessionExpiresAt(null);
     await authService.logoutAll();
     clearAccessToken();
     setRider(null);
@@ -280,6 +393,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const profile = await authService.getMe();
       setRider(profile);
+      setSessionExpiresAt(getSessionExpiresAt());
       if (isAccountDisabled(profile)) {
         setSuspendedState({
           suspended: true,
@@ -299,6 +413,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isBootstrapping,
       isSuspended,
       suspensionMessage: suspendedState.message || rider?.suspensionReason || null,
+      sessionExpiresAt,
       pendingLoginChallenge,
       hasPendingOtp,
       initiateLogin,
@@ -315,6 +430,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isBootstrapping,
       isSuspended,
       suspendedState.message,
+      sessionExpiresAt,
       pendingLoginChallenge,
       hasPendingOtp,
       initiateLogin,
