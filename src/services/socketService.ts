@@ -1,7 +1,15 @@
 import { io, type Socket } from 'socket.io-client';
 import { SOCKET_EVENTS } from '../config/apiEndpoints';
 import { ENV } from '../config/env';
-import { getAccessToken, subscribeTokenChanges } from './httpClient';
+import {
+  clearAccessToken,
+  emitAuthEvent,
+  getAccessToken,
+  getActiveRiderId,
+  getActiveSessionId,
+  refreshAccessToken,
+  subscribeTokenChanges,
+} from './httpClient';
 
 export type SocketConnectionState = 'connected' | 'connecting' | 'reconnecting' | 'disconnected';
 
@@ -28,23 +36,36 @@ class RiderSocketClient {
   private recentEventKeys: string[] = [];
   private recentEventSet = new Set<string>();
   private hasConnectedOnce = false;
+  private connectedSessionId: string | null = null;
+  private authRefreshInFlight = false;
   private unsubscribeToken: (() => void) | null = null;
 
   connect(): void {
     const token = getAccessToken();
+    const currentSessionId = getActiveSessionId();
     if (!token) {
       this.setStatus('disconnected');
       return;
     }
 
     if (this.socket) {
-      if (!this.socket.connected) {
-        this.socket.auth = { token };
-        this.socket.connect();
+      // If session changed within this tab, cleanly replace the socket for the new session
+      if (
+        this.connectedSessionId &&
+        currentSessionId &&
+        this.connectedSessionId !== currentSessionId
+      ) {
+        this.disconnect();
+      } else {
+        if (!this.socket.connected) {
+          this.socket.auth = { token };
+          this.socket.connect();
+        }
+        return;
       }
-      return;
     }
 
+    this.connectedSessionId = currentSessionId;
     const ns = ENV.socketNamespace === '/' ? '' : ENV.socketNamespace;
     const url = `${ENV.socketUrl}${ns}`;
     this.setStatus('connecting');
@@ -55,9 +76,9 @@ class RiderSocketClient {
       transports: ['websocket', 'polling'],
       autoConnect: true,
       reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1500,
-      reconnectionDelayMax: 15_000,
+      reconnectionAttempts: 12,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 30_000,
       auth: {
         token: getAccessToken() || undefined,
       },
@@ -76,7 +97,51 @@ class RiderSocketClient {
       this.setStatus('disconnected');
     });
 
-    this.socket.on('connect_error', () => {
+    // Only react to revocation events targeted at THIS Rider / THIS Session
+    this.socket.on('session:revoked', (payload: { sessionId?: string; riderId?: string; reason?: string } | undefined) => {
+      const activeSid = getActiveSessionId();
+      const activeRid = getActiveRiderId();
+      if (payload?.sessionId && activeSid && payload.sessionId !== activeSid) {
+        return;
+      }
+      if (payload?.riderId && activeRid && payload.riderId !== activeRid) {
+        return;
+      }
+      this.disconnect();
+      clearAccessToken();
+      emitAuthEvent('expired');
+    });
+
+    this.socket.on('account:restricted', (payload: { riderId?: string; reason?: string } | undefined) => {
+      const activeRid = getActiveRiderId();
+      if (payload?.riderId && activeRid && payload.riderId !== activeRid) {
+        return;
+      }
+      this.disconnect();
+      clearAccessToken();
+      emitAuthEvent('suspended', payload?.reason);
+    });
+
+    this.socket.on('connect_error', (err) => {
+      const msg = String(err?.message || '');
+      if (msg.includes('AUTH_EXPIRED') && !this.authRefreshInFlight) {
+        this.authRefreshInFlight = true;
+        void refreshAccessToken()
+          .then((nextToken) => {
+            if (nextToken && this.socket) {
+              this.socket.auth = { token: nextToken };
+            }
+          })
+          .catch(() => {
+            // HttpClient handles expired auth cleanly without touching 429/network outages
+          })
+          .finally(() => {
+            this.authRefreshInFlight = false;
+          });
+      } else if (msg.includes('AUTH_REVOKED') || msg.includes('AUTH_FORBIDDEN')) {
+        this.disconnect();
+        return;
+      }
       this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'disconnected');
     });
 
@@ -114,6 +179,7 @@ class RiderSocketClient {
   disconnect(): void {
     this.unsubscribeToken?.();
     this.unsubscribeToken = null;
+    this.connectedSessionId = null;
     if (this.socket) {
       this.socket.removeAllListeners();
       this.socket.disconnect();

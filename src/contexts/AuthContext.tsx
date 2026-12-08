@@ -11,8 +11,12 @@ import { authService } from '../services/authService';
 import {
   clearAccessToken,
   getAccessToken,
+  getActiveRiderId,
+  getActiveSessionId,
   normalizeApiError,
+  setSessionContext,
   subscribeAuthEvents,
+  subscribeCrossTabSessionSync,
 } from '../services/httpClient';
 import { riderSocket } from '../services/socketService';
 import type {
@@ -105,7 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [bootstrap]);
 
   useEffect(() => {
-    return subscribeAuthEvents((reason, message) => {
+    const unsubAuth = subscribeAuthEvents((reason, message) => {
       if (reason === 'suspended') {
         setSuspendedState({
           suspended: true,
@@ -122,7 +126,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         apiMemoryCache.clear();
       }
     });
-  }, []);
+
+    // Strict per-session / per-rider cross-tab sync: logging in or out as Rider A
+    // in one tab NEVER logs out or overwrites Rider B in another tab.
+    const unsubSync = subscribeCrossTabSessionSync((evt) => {
+      const currentSid = getActiveSessionId();
+      const currentRiderId = getActiveRiderId() || rider?.riderId || rider?.id || null;
+
+      if (evt.type === 'SESSION_REFRESHED') {
+        if (evt.sessionId && currentSid && evt.sessionId === currentSid && evt.csrfToken) {
+          setSessionContext({
+            sessionId: evt.sessionId,
+            csrfToken: evt.csrfToken,
+            riderId: evt.riderId ?? currentRiderId,
+          });
+        }
+        return;
+      }
+
+      if (evt.type === 'SESSION_LOGGED_OUT') {
+        if (evt.sessionId && currentSid && evt.sessionId === currentSid) {
+          setPendingLoginChallenge(null);
+          clearAccessToken();
+          setRider(null);
+          riderSocket.disconnect();
+          apiMemoryCache.clear();
+        }
+        return;
+      }
+
+      if (evt.type === 'RIDER_LOGOUT_ALL') {
+        if (evt.riderId && currentRiderId && evt.riderId === currentRiderId) {
+          setPendingLoginChallenge(null);
+          clearAccessToken();
+          setRider(null);
+          riderSocket.disconnect();
+          apiMemoryCache.clear();
+        }
+        return;
+      }
+
+      if (evt.type === 'RIDER_SUSPENDED') {
+        if (evt.riderId && currentRiderId && evt.riderId === currentRiderId) {
+          setSuspendedState({
+            suspended: true,
+            message: evt.message || 'Your rider account has been disabled. Contact ZUSKO dispatch.',
+          });
+          setPendingLoginChallenge(null);
+          clearAccessToken();
+          riderSocket.disconnect();
+        }
+      }
+    });
+
+    return () => {
+      unsubAuth();
+      unsubSync();
+    };
+  }, [rider?.id, rider?.riderId]);
 
   const isSuspended = suspendedState.suspended || isAccountDisabled(rider);
   const isAuthenticated = isEligibleAuthenticatedRider(rider) && !isSuspended;
@@ -141,6 +202,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSuspendedState({ suspended: false, message: null });
       setPendingLoginChallenge(null);
       clearAccessToken();
+      apiMemoryCache.clear();
       setRider(null);
       const challenge = await authService.loginStep1(payload);
       setPendingLoginChallenge(challenge);

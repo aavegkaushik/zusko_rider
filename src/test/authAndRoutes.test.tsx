@@ -13,9 +13,14 @@ import {
   clearAccessToken,
   extractCsrfFromResponse,
   getAccessToken,
+  getActiveSessionId,
   getCsrfToken,
+  httpClient,
+  normalizeApiError,
+  refreshAccessToken,
   setAccessToken,
   setCsrfToken,
+  setSessionContext,
 } from '../services/httpClient';
 import { notificationService } from '../services/notificationService';
 import { riderService } from '../services/riderService';
@@ -630,5 +635,145 @@ describe('Email OTP Authentication, Protected Routes, Activation & Password Reco
       expect(disconnectSpy).toHaveBeenCalled();
       expect(getAccessToken()).toBeNull();
     });
+  });
+
+  it('scopes CSRF/session storage per sessionId, ignores unrelated cross-tab logout broadcasts, and preserves session on HTTP 429', async () => {
+    setSessionContext({
+      sessionId: 'rsess_rider_B_9999',
+      csrfToken: 'csrf_rider_B',
+      riderId: 'ZRK10002',
+    });
+    setAccessToken('jwt_rider_B_valid');
+
+    vi.spyOn(authService, 'restoreSession').mockResolvedValueOnce({
+      id: 'r-20',
+      riderId: 'ZRK10002',
+      name: 'Rider B',
+      email: 'riderb@zusko.in',
+      phone: '9876543222',
+      accountStatus: 'ACTIVE',
+      emailVerified: true,
+      adminApproved: true,
+    });
+    vi.spyOn(authService, 'getMe').mockResolvedValue({
+      id: 'r-20',
+      riderId: 'ZRK10002',
+      name: 'Rider B',
+      email: 'riderb@zusko.in',
+      phone: '9876543222',
+      accountStatus: 'ACTIVE',
+      emailVerified: true,
+      adminApproved: true,
+    });
+    vi.spyOn(riderSocket, 'connect').mockImplementation(() => {});
+    vi.spyOn(notificationService, 'list').mockResolvedValue({ items: [], unreadCount: 0 });
+    vi.spyOn(riderService, 'getDashboard').mockResolvedValue({
+      currentDate: '2026-12-08T00:00:00Z',
+      shiftStatus: 'ACTIVE',
+      canStartShift: false,
+      canEndShift: true,
+      shiftEligibilityReason: '',
+      assignedSlots: [],
+      metrics: {
+        totalTasks: 0,
+        pendingPickups: 0,
+        pendingDeliveries: 0,
+        completedTasks: 0,
+        failedTasks: 0,
+        outstandingCollections: 0,
+      },
+      todaysTasks: [],
+    });
+
+    // Scoped CSRF cookie belongs to Rider A, must NEVER overwrite Rider B's active session CSRF
+    document.cookie = 'zusko_rider_csrf_rsess_rider_A_1111=csrf_rider_A; path=/';
+    expect(getActiveSessionId()).toBe('rsess_rider_B_9999');
+    expect(getCsrfToken()).toBe('csrf_rider_B');
+
+    // BroadcastChannel sync targeting Rider A's session MUST NOT log out Rider B
+    let channelCb: ((evt: unknown) => void) | null = null;
+    class MockBroadcastChannel {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      constructor() {
+        channelCb = (data: unknown) => {
+          this.onmessage?.({ data } as MessageEvent);
+        };
+      }
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+
+    renderWithRouter(['/dashboard']);
+
+    await waitFor(() => {
+      expect(screen.getByText('Rider B')).toBeInTheDocument();
+    });
+
+    act(() => {
+      channelCb?.({
+        type: 'SESSION_LOGGED_OUT',
+        sessionId: 'rsess_rider_A_1111',
+        riderId: 'ZRK10001',
+      });
+      channelCb?.({
+        type: 'RIDER_LOGOUT_ALL',
+        riderId: 'ZRK10001',
+      });
+    });
+
+    // Rider B stays logged in cleanly!
+    expect(getAccessToken()).toBe('jwt_rider_B_valid');
+    expect(screen.getByText('Rider B')).toBeInTheDocument();
+
+    // HTTP 429 on API MUST NOT wipe active tokens or emit logout or trigger /refresh
+    const adapterBackup = httpClient.defaults.adapter;
+    const refreshSpy = vi.fn().mockRejectedValue(new Error('Should never refresh on 429'));
+    httpClient.defaults.adapter = async (config) => {
+      if (String(config.url || '').includes('/refresh')) {
+        return refreshSpy();
+      }
+      throw new AxiosError(
+        'Too many requests',
+        'ERR_BAD_REQUEST',
+        config,
+        undefined,
+        {
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { 'retry-after': '18' },
+          config,
+          data: { code: 'OTP_RESEND_COOLDOWN', message: 'Please wait before retrying.' },
+        },
+      );
+    };
+
+    try {
+      await expect(httpClient.get('/rider/dashboard')).rejects.toBeTruthy();
+      expect(refreshSpy).not.toHaveBeenCalled();
+      expect(getAccessToken()).toBe('jwt_rider_B_valid');
+      expect(getActiveSessionId()).toBe('rsess_rider_B_9999');
+    } finally {
+      httpClient.defaults.adapter = adapterBackup;
+    }
+
+    const parsed429 = normalizeApiError(
+      new AxiosError('Too many requests', 'ERR_BAD_REQUEST', undefined, undefined, {
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: { 'retry-after': '18' },
+        config: { headers: {} } as never,
+        data: { code: 'OTP_RESEND_COOLDOWN', message: 'Please wait before retrying.' },
+      }),
+    );
+    expect(parsed429.status).toBe(429);
+    expect(parsed429.retryAfterSeconds).toBe(18);
+    expect(parsed429.message).toContain('18s');
+
+    vi.unstubAllGlobals();
+    document.cookie =
+      'zusko_rider_csrf_rsess_rider_A_1111=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    clearAccessToken();
+    void refreshAccessToken;
   });
 });

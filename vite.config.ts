@@ -70,6 +70,10 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
           {
+            urlPattern: /^https:\/\/[a-z0-9.-]+\.workers\.dev\/.*/i,
+            handler: 'NetworkOnly',
+          },
+          {
             urlPattern: /^https?:\/\/localhost(?::\d+)?\/(?:api|socket\.io)\/.*/i,
             handler: 'NetworkOnly',
           },

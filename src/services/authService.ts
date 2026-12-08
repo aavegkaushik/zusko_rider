@@ -17,24 +17,38 @@ import type {
 } from '../types/auth';
 import { apiMemoryCache } from '../utils/cache';
 import {
+  broadcastSessionEvent,
   clearAccessToken,
   extractCsrfFromResponse,
+  extractSessionIdFromResponse,
   extractTokenFromPayload,
+  getActiveRiderId,
+  getActiveSessionId,
   httpClient,
+  normalizeApiError,
   refreshAccessToken,
   setAccessToken,
-  setCsrfToken,
+  setSessionContext,
 } from './httpClient';
 import { normalizeRiderProfile, normalizeSessions, unwrapData } from './normalizers';
 
-function syncTokensFromAuthPayload(headers: Record<string, unknown>, data: unknown): void {
+function syncTokensFromAuthPayload(
+  headers: Record<string, unknown>,
+  data: unknown,
+  riderId?: string | null,
+): void {
+  const sessionId = extractSessionIdFromResponse(headers, data);
+  const csrf = extractCsrfFromResponse(headers, data);
+  if (sessionId || csrf || riderId) {
+    setSessionContext({
+      ...(sessionId ? { sessionId } : {}),
+      ...(csrf ? { csrfToken: csrf } : {}),
+      ...(riderId ? { riderId } : {}),
+    });
+  }
   const token = extractTokenFromPayload(data);
   if (token) {
     setAccessToken(token);
-  }
-  const csrf = extractCsrfFromResponse(headers, data);
-  if (csrf) {
-    setCsrfToken(csrf);
   }
 }
 
@@ -63,12 +77,13 @@ export const authService = {
       otp: payload.otp.trim(),
     });
 
+    const rider = normalizeRiderProfile(response.data);
     syncTokensFromAuthPayload(
       response.headers as Record<string, unknown>,
       response.data,
+      rider.riderId || rider.id || null,
     );
 
-    const rider = normalizeRiderProfile(response.data);
     if (!rider.id && !rider.riderId) {
       return this.getMe();
     }
@@ -85,10 +100,18 @@ export const authService = {
   async restoreSession(): Promise<RiderProfile | null> {
     try {
       await refreshAccessToken();
-      return await this.getMe();
-    } catch {
-      clearAccessToken();
-      return null;
+      const profile = await this.getMe();
+      if (profile.riderId || profile.id) {
+        setSessionContext({ riderId: profile.riderId || profile.id });
+      }
+      return profile;
+    } catch (error) {
+      const parsed = normalizeApiError(error);
+      if (parsed.status === 401 || parsed.status === 403 || parsed.status === 400) {
+        clearAccessToken();
+        return null;
+      }
+      throw error;
     }
   },
 
@@ -98,20 +121,39 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
+    const sessionId = getActiveSessionId();
+    const riderId = getActiveRiderId();
     try {
-      await httpClient.post(API_ENDPOINTS.auth.logout, {});
+      await httpClient.post(
+        API_ENDPOINTS.auth.logout,
+        sessionId ? { sessionId } : {},
+      );
     } finally {
       clearAccessToken();
       apiMemoryCache.clear();
+      if (sessionId) {
+        broadcastSessionEvent({
+          type: 'SESSION_LOGGED_OUT',
+          sessionId,
+          riderId,
+        });
+      }
     }
   },
 
   async logoutAll(): Promise<void> {
+    const riderId = getActiveRiderId();
     try {
       await httpClient.post(API_ENDPOINTS.auth.logoutAll, {});
     } finally {
       clearAccessToken();
       apiMemoryCache.clear();
+      if (riderId) {
+        broadcastSessionEvent({
+          type: 'RIDER_LOGOUT_ALL',
+          riderId,
+        });
+      }
     }
   },
 
@@ -209,6 +251,7 @@ export const authService = {
     syncTokensFromAuthPayload(
       response.headers as Record<string, unknown>,
       response.data,
+      getActiveRiderId(),
     );
   },
 
@@ -219,5 +262,16 @@ export const authService = {
 
   async revokeSession(sessionId: string): Promise<void> {
     await httpClient.delete(API_ENDPOINTS.auth.revokeSession(sessionId));
+    const currentSid = getActiveSessionId();
+    if (currentSid && currentSid === sessionId) {
+      const riderId = getActiveRiderId();
+      clearAccessToken();
+      apiMemoryCache.clear();
+      broadcastSessionEvent({
+        type: 'SESSION_LOGGED_OUT',
+        sessionId: currentSid,
+        riderId,
+      });
+    }
   },
 };

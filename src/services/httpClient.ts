@@ -5,10 +5,24 @@ import type { ApiErrorInfo } from '../types/api';
 
 let inMemoryAccessToken: string | null = null;
 let inMemoryCsrfToken: string | null = null;
+let inMemorySessionId: string | null = null;
+let inMemoryRiderId: string | null = null;
 let refreshPromise: Promise<string | null> | null = null;
+let refreshCooldownUntil = 0;
+
+const TAB_SESSION_STORAGE_KEY = 'zusko_rider_tab_session';
+const BROADCAST_CHANNEL_NAME = 'zusko_rider_session_sync';
 
 type TokenListener = (token: string | null) => void;
 type AuthEventListener = (reason: 'expired' | 'suspended', message?: string) => void;
+
+export interface SessionSyncMessage {
+  type: 'SESSION_LOGGED_OUT' | 'RIDER_LOGOUT_ALL' | 'SESSION_REFRESHED' | 'RIDER_SUSPENDED';
+  sessionId?: string | null;
+  riderId?: string | null;
+  csrfToken?: string | null;
+  message?: string;
+}
 
 const tokenListeners = new Set<TokenListener>();
 const authEventListeners = new Set<AuthEventListener>();
@@ -23,7 +37,73 @@ const CSRF_COOKIE_NAMES = [
   'xsrf-token',
 ];
 
-function readCsrfCookie(): string | null {
+interface StoredTabSessionMeta {
+  sessionId?: string | null;
+  csrfToken?: string | null;
+  riderId?: string | null;
+}
+
+function readTabSessionStorage(): StoredTabSessionMeta | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(TAB_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredTabSessionMeta;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTabSessionStorage(meta: StoredTabSessionMeta | null): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (!meta || (!meta.sessionId && !meta.csrfToken && !meta.riderId)) {
+      sessionStorage.removeItem(TAB_SESSION_STORAGE_KEY);
+      return;
+    }
+    sessionStorage.setItem(TAB_SESSION_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage quota errors in restricted webviews
+  }
+}
+
+export function getActiveSessionId(): string | null {
+  return inMemorySessionId || readTabSessionStorage()?.sessionId || null;
+}
+
+export function getActiveRiderId(): string | null {
+  return inMemoryRiderId || readTabSessionStorage()?.riderId || null;
+}
+
+export function setSessionContext(meta: {
+  sessionId?: string | null;
+  csrfToken?: string | null;
+  riderId?: string | null;
+}): void {
+  if (meta.sessionId !== undefined) {
+    inMemorySessionId = meta.sessionId && meta.sessionId.trim() ? meta.sessionId.trim() : null;
+  }
+  if (meta.csrfToken !== undefined) {
+    inMemoryCsrfToken = meta.csrfToken && meta.csrfToken.trim() ? meta.csrfToken.trim() : null;
+  }
+  if (meta.riderId !== undefined) {
+    inMemoryRiderId = meta.riderId && meta.riderId.trim() ? meta.riderId.trim() : null;
+  }
+
+  // Persist ONLY non-secret sessionId/csrfToken/riderId in tab-isolated sessionStorage
+  // whenever an explicit server sessionId exists (never stores refreshToken or tokens in localStorage).
+  const sid = getActiveSessionId();
+  if (sid) {
+    writeTabSessionStorage({
+      sessionId: sid,
+      csrfToken: inMemoryCsrfToken,
+      riderId: inMemoryRiderId,
+    });
+  }
+}
+
+function readCsrfCookie(targetSessionId?: string | null): string | null {
   if (typeof document === 'undefined' || !document.cookie) return null;
   const pairs = document.cookie.split(';').map((part) => part.trim());
   const cookieMap = new Map<string, string>();
@@ -34,25 +114,47 @@ function readCsrfCookie(): string | null {
     const val = decodeURIComponent(pair.slice(eqIdx + 1).trim());
     if (val) cookieMap.set(key, val);
   }
+
+  if (targetSessionId) {
+    const scoped = cookieMap.get(`zusko_rider_csrf_${targetSessionId}`);
+    if (scoped) return scoped;
+  }
+
   for (const name of CSRF_COOKIE_NAMES) {
     const exact = cookieMap.get(name);
     if (exact) return exact;
   }
-  for (const [key, val] of cookieMap.entries()) {
-    const lower = key.toLowerCase();
-    if (lower.includes('csrf') || lower.includes('xsrf')) {
-      return val;
+  if (!targetSessionId) {
+    for (const [key, val] of cookieMap.entries()) {
+      const lower = key.toLowerCase();
+      if ((lower.includes('csrf') || lower.includes('xsrf')) && !lower.startsWith('zusko_rider_csrf_')) {
+        return val;
+      }
     }
   }
   return null;
 }
 
-export function getCsrfToken(): string | null {
-  return inMemoryCsrfToken || readCsrfCookie();
+export function getCsrfToken(sessionId?: string | null): string | null {
+  const sid = sessionId ?? getActiveSessionId();
+  if (inMemoryCsrfToken) return inMemoryCsrfToken;
+  const stored = readTabSessionStorage();
+  if (stored?.csrfToken && (!sid || !stored.sessionId || stored.sessionId === sid)) {
+    return stored.csrfToken;
+  }
+  return readCsrfCookie(sid);
 }
 
 export function setCsrfToken(token: string | null): void {
   inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+  const sid = getActiveSessionId();
+  if (sid) {
+    writeTabSessionStorage({
+      sessionId: sid,
+      csrfToken: inMemoryCsrfToken,
+      riderId: getActiveRiderId(),
+    });
+  }
 }
 
 export function extractCsrfFromResponse(
@@ -78,6 +180,28 @@ export function extractCsrfFromResponse(
   return null;
 }
 
+export function extractSessionIdFromResponse(
+  headers?: Record<string, unknown>,
+  payload?: unknown,
+): string | null {
+  if (headers) {
+    const headerVal = headers['x-rider-session-id'] ?? headers['X-Rider-Session-Id'];
+    if (typeof headerVal === 'string' && headerVal.trim()) {
+      return headerVal.trim();
+    }
+  }
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const data =
+      obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : obj;
+    const candidate = data.sessionId ?? obj.sessionId;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }
@@ -89,6 +213,10 @@ export function setAccessToken(token: string | null): void {
 
 export function clearAccessToken(): void {
   inMemoryCsrfToken = null;
+  inMemorySessionId = null;
+  inMemoryRiderId = null;
+  refreshCooldownUntil = 0;
+  writeTabSessionStorage(null);
   setAccessToken(null);
 }
 
@@ -106,8 +234,42 @@ export function subscribeAuthEvents(listener: AuthEventListener): () => void {
   };
 }
 
-function emitAuthEvent(reason: 'expired' | 'suspended', message?: string): void {
+export function emitAuthEvent(reason: 'expired' | 'suspended', message?: string): void {
   authEventListeners.forEach((listener) => listener(reason, message));
+}
+
+export function broadcastSessionEvent(event: SessionSyncMessage): void {
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    channel.postMessage(event);
+    channel.close();
+  } catch {
+    // Ignore unsupported BroadcastChannel contexts
+  }
+}
+
+export function subscribeCrossTabSessionSync(
+  handler: (event: SessionSyncMessage) => void,
+): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  try {
+    const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    channel.onmessage = (msg: MessageEvent<SessionSyncMessage>) => {
+      if (msg?.data && typeof msg.data === 'object') {
+        handler(msg.data);
+      }
+    };
+    return () => {
+      try {
+        channel.close();
+      } catch {
+        // Ignore close failure
+      }
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 export const httpClient = axios.create({
@@ -148,6 +310,13 @@ const PUBLIC_AUTH_PATHS = [
   API_ENDPOINTS.auth.resetPassword,
 ];
 
+const SCOPED_COOKIE_AUTH_PATHS = [
+  API_ENDPOINTS.auth.loginVerifyOtp,
+  API_ENDPOINTS.auth.refresh,
+  API_ENDPOINTS.auth.logout,
+  API_ENDPOINTS.auth.changePassword,
+];
+
 function isSuspendedResponse(status: number, code?: string, message?: string): boolean {
   const normalizedCode = (code || '').toUpperCase();
   const normalizedMsg = (message || '').toUpperCase();
@@ -155,7 +324,7 @@ function isSuspendedResponse(status: number, code?: string, message?: string): b
     normalizedCode.includes('SUSPEND') ||
     normalizedCode.includes('DISABLED') ||
     normalizedCode.includes('DEACTIVAT') ||
-    normalizedCode.includes('INACTIVE')
+    normalizedCode.includes('RIDER_ACCOUNT_INACTIVE')
   ) {
     return true;
   }
@@ -175,37 +344,103 @@ export function extractTokenFromPayload(payload: unknown): string | null {
   return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
 }
 
+async function withRefreshLock<T>(sessionId: string | null, fn: () => Promise<T>): Promise<T> {
+  const locksApi =
+    typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: { request: (name: string, cb: () => Promise<T>) => Promise<T> } }).locks : undefined;
+
+  if (locksApi && typeof locksApi.request === 'function' && sessionId) {
+    return locksApi.request(`zusko_rider_refresh_${sessionId}`, fn);
+  }
+  return fn();
+}
+
 export async function refreshAccessToken(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
+  if (Date.now() < refreshCooldownUntil) {
+    throw new Error('Session refresh is temporarily rate limited. Please retry shortly.');
+  }
 
   refreshPromise = (async () => {
+    const activeSessionId = getActiveSessionId();
     try {
-      const csrf = getCsrfToken();
-      const response = await refreshClient.post(
-        API_ENDPOINTS.auth.refresh,
-        {},
-        csrf ? { headers: { 'X-CSRF-Token': csrf } } : undefined,
-      );
-      const nextCsrf = extractCsrfFromResponse(
-        response.headers as Record<string, unknown>,
-        response.data,
-      );
-      if (nextCsrf) {
-        setCsrfToken(nextCsrf);
-      }
-      const nextToken = extractTokenFromPayload(response.data);
-      if (nextToken) {
-        setAccessToken(nextToken);
-        return nextToken;
-      }
-      // Support pure cookie-session backends that confirm session via 200 without bearer token
-      return '';
+      return await withRefreshLock(activeSessionId, async () => {
+        const sidNow = getActiveSessionId() || activeSessionId;
+        const csrf = getCsrfToken(sidNow);
+        const headers: Record<string, string> = {
+          'X-Rider-Session-Mode': 'scoped',
+        };
+        if (csrf) headers['X-CSRF-Token'] = csrf;
+        if (sidNow) headers['X-Rider-Session-Id'] = sidNow;
+
+        const response = await refreshClient.post(
+          API_ENDPOINTS.auth.refresh,
+          sidNow ? { sessionId: sidNow } : {},
+          { headers },
+        );
+
+        const nextSessionId =
+          extractSessionIdFromResponse(response.headers as Record<string, unknown>, response.data) ||
+          sidNow;
+        const nextCsrf = extractCsrfFromResponse(
+          response.headers as Record<string, unknown>,
+          response.data,
+        );
+        const respRider =
+          (response.data as Record<string, unknown> | undefined)?.rider as Record<string, unknown> | undefined;
+        const nextRiderId =
+          typeof respRider?.riderId === 'string' ? respRider.riderId : getActiveRiderId();
+
+        setSessionContext({
+          sessionId: nextSessionId,
+          csrfToken: nextCsrf ?? csrf ?? null,
+          riderId: nextRiderId,
+        });
+
+        if (nextSessionId && nextCsrf) {
+          broadcastSessionEvent({
+            type: 'SESSION_REFRESHED',
+            sessionId: nextSessionId,
+            riderId: nextRiderId,
+            csrfToken: nextCsrf,
+          });
+        }
+
+        const nextToken = extractTokenFromPayload(response.data);
+        if (nextToken) {
+          setAccessToken(nextToken);
+          return nextToken;
+        }
+        return '';
+      });
     } catch (error) {
       const parsed = normalizeApiError(error);
-      clearAccessToken();
-      if (parsed.isSuspended) {
-        emitAuthEvent('suspended', parsed.message);
+      if (parsed.status === 429) {
+        const waitSec = Math.min(60, Math.max(2, parsed.retryAfterSeconds ?? 5));
+        refreshCooldownUntil = Date.now() + waitSec * 1000;
+        throw error;
       }
+
+      // Preserve local auth state on transient network outages or 5xx errors
+      if (parsed.isNetworkError || parsed.status >= 500 || parsed.status === 0) {
+        throw error;
+      }
+
+      if (parsed.isSuspended) {
+        const suspendedRiderId = getActiveRiderId();
+        clearAccessToken();
+        emitAuthEvent('suspended', parsed.message);
+        if (suspendedRiderId) {
+          broadcastSessionEvent({
+            type: 'RIDER_SUSPENDED',
+            riderId: suspendedRiderId,
+            message: parsed.message,
+          });
+        }
+        throw error;
+      }
+
+      // Clear tokens only on genuine 401/403 session invalidation
+      clearAccessToken();
       throw error;
     } finally {
       refreshPromise = null;
@@ -219,9 +454,17 @@ httpClient.interceptors.request.use((config) => {
   if (inMemoryAccessToken && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${inMemoryAccessToken}`;
   }
+  const activeSessionId = getActiveSessionId();
+  if (activeSessionId && !config.headers['X-Rider-Session-Id']) {
+    config.headers['X-Rider-Session-Id'] = activeSessionId;
+  }
+  const url = config.url || '';
+  if (SCOPED_COOKIE_AUTH_PATHS.some((path) => url.includes(path))) {
+    config.headers['X-Rider-Session-Mode'] = 'scoped';
+  }
   const method = (config.method || 'get').toLowerCase();
   if (method !== 'get' && method !== 'head' && method !== 'options') {
-    const csrf = getCsrfToken();
+    const csrf = getCsrfToken(activeSessionId);
     if (csrf && !config.headers['X-CSRF-Token']) {
       config.headers['X-CSRF-Token'] = csrf;
     }
@@ -231,12 +474,19 @@ httpClient.interceptors.request.use((config) => {
 
 httpClient.interceptors.response.use(
   (response) => {
+    const nextSessionId = extractSessionIdFromResponse(
+      response.headers as Record<string, unknown>,
+      response.data,
+    );
     const nextCsrf = extractCsrfFromResponse(
       response.headers as Record<string, unknown>,
       response.data,
     );
-    if (nextCsrf) {
-      setCsrfToken(nextCsrf);
+    if (nextSessionId || nextCsrf) {
+      setSessionContext({
+        ...(nextSessionId ? { sessionId: nextSessionId } : {}),
+        ...(nextCsrf ? { csrfToken: nextCsrf } : {}),
+      });
     }
     return response;
   },
@@ -251,9 +501,22 @@ httpClient.interceptors.response.use(
     const code = typeof data?.code === 'string' ? data.code : undefined;
     const message = typeof data?.message === 'string' ? data.message : undefined;
 
+    if (status === 429) {
+      // Never treat rate-limiting as a session expiration or trigger refresh storms
+      return Promise.reject(error);
+    }
+
     if (isSuspendedResponse(status, code, message)) {
+      const suspendedRiderId = getActiveRiderId();
       clearAccessToken();
       emitAuthEvent('suspended', message);
+      if (suspendedRiderId) {
+        broadcastSessionEvent({
+          type: 'RIDER_SUSPENDED',
+          riderId: suspendedRiderId,
+          message,
+        });
+      }
       return Promise.reject(error);
     }
 
@@ -269,9 +532,16 @@ httpClient.interceptors.response.use(
         } else {
           delete originalRequest.headers.Authorization;
         }
+        const refreshedSid = getActiveSessionId();
+        if (refreshedSid) {
+          originalRequest.headers['X-Rider-Session-Id'] = refreshedSid;
+        }
         return httpClient(originalRequest);
-      } catch {
-        emitAuthEvent('expired');
+      } catch (refreshError) {
+        const parsedRefresh = normalizeApiError(refreshError);
+        if (parsedRefresh.status === 401 || parsedRefresh.status === 403) {
+          emitAuthEvent('expired');
+        }
         return Promise.reject(error);
       }
     }
@@ -292,6 +562,7 @@ export function normalizeApiError(error: unknown): ApiErrorInfo {
   if (axios.isAxiosError(error)) {
     const status = error.response?.status ?? 0;
     const data = (error.response?.data || {}) as Record<string, unknown>;
+    const headers = (error.response?.headers || {}) as Record<string, unknown>;
     const code = typeof data.code === 'string' ? data.code : undefined;
     const serverMsg =
       (typeof data.message === 'string' && data.message) ||
@@ -310,10 +581,40 @@ export function normalizeApiError(error: unknown): ApiErrorInfo {
     }
 
     const isSuspended = isSuspendedResponse(status, code, serverMsg);
+    const headerRetryRaw = headers['retry-after'] ?? headers['Retry-After'];
+    const headerRetrySec =
+      typeof headerRetryRaw === 'string' || typeof headerRetryRaw === 'number'
+        ? Number(headerRetryRaw)
+        : NaN;
     const retryAfterSeconds =
-      typeof data.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined;
+      typeof data.retryAfterSeconds === 'number'
+        ? data.retryAfterSeconds
+        : Number.isFinite(headerRetrySec) && headerRetrySec > 0
+          ? Math.ceil(headerRetrySec)
+          : undefined;
     const attemptsRemaining =
       typeof data.attemptsRemaining === 'number' ? data.attemptsRemaining : undefined;
+
+    let finalMessage = serverMsg;
+    if (!finalMessage) {
+      if (status === 429) {
+        finalMessage = retryAfterSeconds
+          ? `Too many requests. Please wait ${retryAfterSeconds} second(s) before trying again.`
+          : 'Too many requests. Please wait before trying again.';
+      } else if (status === 401) {
+        finalMessage = 'Your session has expired or credentials are invalid.';
+      } else if (status >= 500) {
+        finalMessage = 'Server error occurred. Please try again shortly.';
+      } else {
+        finalMessage = 'Request failed. Please check your details and retry.';
+      }
+    } else if (
+      status === 429 &&
+      retryAfterSeconds &&
+      !/\b\d+\s*(sec|second|min|minute)/i.test(finalMessage)
+    ) {
+      finalMessage = `${finalMessage} (Retry in ${retryAfterSeconds}s)`;
+    }
 
     return {
       status,
@@ -321,15 +622,7 @@ export function normalizeApiError(error: unknown): ApiErrorInfo {
       retryAfterSeconds,
       attemptsRemaining,
       isSuspended,
-      message:
-        serverMsg ||
-        (status === 429
-          ? 'Too many requests. Please wait before trying again.'
-          : status === 401
-            ? 'Your session has expired or credentials are invalid.'
-            : status >= 500
-              ? 'Server error occurred. Please try again shortly.'
-              : 'Request failed. Please check your details and retry.'),
+      message: finalMessage,
     };
   }
 
